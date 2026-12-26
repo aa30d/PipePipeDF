@@ -1,4 +1,4 @@
-From 1de894dde384339ea7009796fcea945322a9dcb2 Mon Sep 17 00:00:00 2001
+From 03808d0bdd5c6e544a42090a475f51421115a4f7 Mon Sep 17 00:00:00 2001
 From: Arena Agent <agent@arena.ai>
 Date: Sat, 26 Dec 2026 18:43:06 +0000
 Subject: [PATCH] feat: built-in YouTube domain fronting (opt-in)
@@ -12,13 +12,13 @@ and the HttpsURLConnection-based YouTube playback data source.
 ---
  .../debug/java/org/schabi/newpipe/DebugApp.kt |   3 +-
  app/src/main/java/org/schabi/newpipe/App.java |   6 +-
- .../network/YoutubeDomainFronting.java        | 208 ++++++++++++++++++
+ .../network/YoutubeDomainFronting.java        | 243 ++++++++++++++++++
  .../datasource/YoutubeHttpDataSource.java     |  14 +-
  .../schabi/newpipe/util/PicassoHelper.java    |   3 +-
- app/src/main/res/values/settings_keys.xml     |   1 +
- app/src/main/res/values/strings.xml           |   2 +
- app/src/main/res/xml/advanced_settings.xml    |   8 +
- 8 files changed, 241 insertions(+), 4 deletions(-)
+ app/src/main/res/values/settings_keys.xml     |   2 +
+ app/src/main/res/values/strings.xml           |   4 +
+ app/src/main/res/xml/advanced_settings.xml    |  18 ++
+ 8 files changed, 289 insertions(+), 4 deletions(-)
  create mode 100644 app/src/main/java/org/schabi/newpipe/network/YoutubeDomainFronting.java
 
 diff --git a/app/src/debug/java/org/schabi/newpipe/DebugApp.kt b/app/src/debug/java/org/schabi/newpipe/DebugApp.kt
@@ -75,10 +75,10 @@ index 98be76a..8c8196e 100644
      }
 diff --git a/app/src/main/java/org/schabi/newpipe/network/YoutubeDomainFronting.java b/app/src/main/java/org/schabi/newpipe/network/YoutubeDomainFronting.java
 new file mode 100644
-index 0000000..0f908a3
+index 0000000..98f79df
 --- /dev/null
 +++ b/app/src/main/java/org/schabi/newpipe/network/YoutubeDomainFronting.java
-@@ -0,0 +1,208 @@
+@@ -0,0 +1,243 @@
 +package org.schabi.newpipe.network;
 +
 +import android.content.Context;
@@ -94,6 +94,7 @@ index 0000000..0f908a3
 +import java.security.GeneralSecurityException;
 +import java.security.KeyStore;
 +import java.util.Arrays;
++import java.util.Collections;
 +import java.util.List;
 +import java.util.Locale;
 +
@@ -103,6 +104,7 @@ index 0000000..0f908a3
 +import javax.net.ssl.TrustManagerFactory;
 +import javax.net.ssl.X509TrustManager;
 +
++import okhttp3.Dns;
 +import okhttp3.OkHttpClient;
 +import okhttp3.internal.tls.OkHostnameVerifier;
 +
@@ -128,6 +130,12 @@ index 0000000..0f908a3
 +
 +    /** Domain sent as SNI in place of the real host. */
 +    public static final String FRONT_DOMAIN = "www.google.com";
++
++    /**
++     * Google front IP that fronted hosts are connected to. Used instead of the system DNS, which
++     * can return a blocking address for YouTube hosts. Can be changed in the settings.
++     */
++    public static final String DEFAULT_FRONT_IP = "216.239.38.120";
 +
 +    /** Hosts whose TLS connections are fronted; subdomains included. */
 +    private static final List<String> FRONTED_DOMAINS = Arrays.asList(
@@ -193,6 +201,32 @@ index 0000000..0f908a3
 +    }
 +
 +    /**
++     * DNS for OkHttp: fronted hosts resolve to the configured front IP while the switch is on.
++     * Only IPv4 and IPv6 literals are used. Anything else falls back to the system DNS.
++     */
++    private static final Dns FRONTED_DNS = hostname -> {
++        if (isFrontedHost(hostname) && isEnabled()) {
++            final String ip = getFrontIp();
++            if (ip.matches("[0-9.]+") || ip.contains(":")) {
++                return Collections.singletonList(InetAddress.getByName(ip));
++            }
++        }
++        return Dns.SYSTEM.lookup(hostname);
++    };
++
++    /** @return the Google front IP from the settings, or the default if none is set */
++    public static String getFrontIp() {
++        final Context context = appContext;
++        if (context == null) {
++            return DEFAULT_FRONT_IP;
++        }
++        final String ip = PreferenceManager.getDefaultSharedPreferences(context)
++                .getString(context.getString(R.string.youtube_domain_fronting_ip_key),
++                        DEFAULT_FRONT_IP);
++        return ip == null ? "" : ip.trim();
++    }
++
++    /**
 +     * Installs the fronting socket factory on an OkHttp client builder. The factory does nothing
 +     * unless the switch is on, so it is safe to install unconditionally.
 +     *
@@ -207,7 +241,8 @@ index 0000000..0f908a3
 +            final TrustManager[] trustManagers = trustManagerFactory.getTrustManagers();
 +            if (trustManagers.length == 1 && trustManagers[0] instanceof X509TrustManager) {
 +                builder.sslSocketFactory(SOCKET_FACTORY, (X509TrustManager) trustManagers[0])
-+                        .hostnameVerifier(HOSTNAME_VERIFIER);
++                        .hostnameVerifier(HOSTNAME_VERIFIER)
++                        .dns(FRONTED_DNS);
 +            }
 +        } catch (final GeneralSecurityException e) {
 +            // Keep OkHttp's default TLS configuration: fronting is then simply not applied.
@@ -348,35 +383,38 @@ index 048f0a7..3ef54d8 100644
                          512 * 1024 * 1024))
                  // this should already be the default timeout in OkHttp3, but just to be sure...
 diff --git a/app/src/main/res/values/settings_keys.xml b/app/src/main/res/values/settings_keys.xml
-index d8efb39..e2c6bc9 100644
+index d8efb39..af51be1 100644
 --- a/app/src/main/res/values/settings_keys.xml
 +++ b/app/src/main/res/values/settings_keys.xml
-@@ -1910,6 +1910,7 @@
+@@ -1910,6 +1910,8 @@
      <string name="logout_keep_webview_session_key">logout_keep_webview_session</string>
      <string name="login_session_refresh_time_key">login_session_refresh_time</string>
      <string name="youtube_drc_key" translatable="false">youtube_drc</string>
 +    <string name="youtube_domain_fronting_key" translatable="false">youtube_domain_fronting</string>
++    <string name="youtube_domain_fronting_ip_key" translatable="false">youtube_domain_fronting_ip</string>
      <string name="plugin_override_cookies_key" translatable="false">pipepipe_override_cookies</string>
      <string name="plugin_override_cookies_value_key" translatable="false">pipepipe_override_cookies_value</string>
      <string name="feed_check_livestreams_key" translatable="false">feed_check_livestreams</string>
 diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
-index 40dfe70..e3e981f 100644
+index 40dfe70..610262f 100644
 --- a/app/src/main/res/values/strings.xml
 +++ b/app/src/main/res/values/strings.xml
-@@ -1309,6 +1309,8 @@ Only add repositories you trust.</string>
+@@ -1309,6 +1309,10 @@ Only add repositories you trust.</string>
  <string name="plugin_revoked_reason">Withdrawn by the repository maintainers: %1$s. Uninstall it.</string>
  <string name="youtube_drc_title">Stable volume (DRC)</string>
  <string name="youtube_drc_summary">Reduce differences between quiet and loud sounds. Only available for some YouTube videos.</string>
 +<string name="youtube_domain_fronting_title">YouTube domain fronting</string>
++<string name="youtube_domain_fronting_ip_title">Front IP address</string>
++<string name="youtube_domain_fronting_ip_summary">Google front IP that YouTube connects to when fronting is on. Used instead of system DNS. Change it if this address is blocked.</string>
 +<string name="youtube_domain_fronting_summary">Connect to YouTube through a Google front domain (SNI www.google.com) to get past SNI-based blocking. Applies to new connections; restart the app to apply to all. Needs a Google-reachable network.</string>
  <string name="plugin_token_title">Access token</string>
  <string name="plugin_token_summary">Enter the access token provided by the service.</string>
  <string name="feed_check_livestreams_title">Check for livestreams when updating the feed</string>
 diff --git a/app/src/main/res/xml/advanced_settings.xml b/app/src/main/res/xml/advanced_settings.xml
-index 67bd9bf..2378e6d 100644
+index 67bd9bf..3eff81d 100644
 --- a/app/src/main/res/xml/advanced_settings.xml
 +++ b/app/src/main/res/xml/advanced_settings.xml
-@@ -32,6 +32,14 @@
+@@ -32,6 +32,24 @@
                  app:singleLineTitle="false"
                  app:iconSpaceReserved="false" />
  
@@ -385,6 +423,16 @@ index 67bd9bf..2378e6d 100644
 +                android:key="@string/youtube_domain_fronting_key"
 +                android:summary="@string/youtube_domain_fronting_summary"
 +                android:title="@string/youtube_domain_fronting_title"
++                app:singleLineTitle="false"
++                app:iconSpaceReserved="false" />
++
++        <EditTextPreference
++                android:defaultValue="216.239.38.120"
++                android:dependency="@string/youtube_domain_fronting_key"
++                android:inputType="text"
++                android:key="@string/youtube_domain_fronting_ip_key"
++                android:summary="@string/youtube_domain_fronting_ip_summary"
++                android:title="@string/youtube_domain_fronting_ip_title"
 +                app:singleLineTitle="false"
 +                app:iconSpaceReserved="false" />
 +
