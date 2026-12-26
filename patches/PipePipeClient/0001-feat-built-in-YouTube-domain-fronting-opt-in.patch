@@ -1,4 +1,4 @@
-From 03808d0bdd5c6e544a42090a475f51421115a4f7 Mon Sep 17 00:00:00 2001
+From 1f62d984a56deda15aba703b021633680e6f9007 Mon Sep 17 00:00:00 2001
 From: Arena Agent <agent@arena.ai>
 Date: Sat, 26 Dec 2026 18:43:06 +0000
 Subject: [PATCH] feat: built-in YouTube domain fronting (opt-in)
@@ -12,13 +12,13 @@ and the HttpsURLConnection-based YouTube playback data source.
 ---
  .../debug/java/org/schabi/newpipe/DebugApp.kt |   3 +-
  app/src/main/java/org/schabi/newpipe/App.java |   6 +-
- .../network/YoutubeDomainFronting.java        | 243 ++++++++++++++++++
+ .../network/YoutubeDomainFronting.java        | 294 ++++++++++++++++++
  .../datasource/YoutubeHttpDataSource.java     |  14 +-
  .../schabi/newpipe/util/PicassoHelper.java    |   3 +-
  app/src/main/res/values/settings_keys.xml     |   2 +
  app/src/main/res/values/strings.xml           |   4 +
  app/src/main/res/xml/advanced_settings.xml    |  18 ++
- 8 files changed, 289 insertions(+), 4 deletions(-)
+ 8 files changed, 340 insertions(+), 4 deletions(-)
  create mode 100644 app/src/main/java/org/schabi/newpipe/network/YoutubeDomainFronting.java
 
 diff --git a/app/src/debug/java/org/schabi/newpipe/DebugApp.kt b/app/src/debug/java/org/schabi/newpipe/DebugApp.kt
@@ -75,10 +75,10 @@ index 98be76a..8c8196e 100644
      }
 diff --git a/app/src/main/java/org/schabi/newpipe/network/YoutubeDomainFronting.java b/app/src/main/java/org/schabi/newpipe/network/YoutubeDomainFronting.java
 new file mode 100644
-index 0000000..98f79df
+index 0000000..40faa73
 --- /dev/null
 +++ b/app/src/main/java/org/schabi/newpipe/network/YoutubeDomainFronting.java
-@@ -0,0 +1,243 @@
+@@ -0,0 +1,294 @@
 +package org.schabi.newpipe.network;
 +
 +import android.content.Context;
@@ -89,8 +89,10 @@ index 0000000..98f79df
 +import org.schabi.newpipe.R;
 +
 +import java.io.IOException;
++import java.net.Inet4Address;
 +import java.net.InetAddress;
 +import java.net.Socket;
++import java.net.UnknownHostException;
 +import java.security.GeneralSecurityException;
 +import java.security.KeyStore;
 +import java.util.Arrays;
@@ -132,10 +134,23 @@ index 0000000..98f79df
 +    public static final String FRONT_DOMAIN = "www.google.com";
 +
 +    /**
-+     * Google front IP that fronted hosts are connected to. Used instead of the system DNS, which
-+     * can return a blocking address for YouTube hosts. Can be changed in the settings.
++     * Host whose DNS answer is used as the Google front IP when no IP is set in the settings. A
++     * lookup for this name is not blocked on the networks where YouTube's name is poisoned.
++     */
++    public static final String FRONT_IP_LOOKUP_HOST = "www.google.com";
++
++    /**
++     * Front IP used when the lookup of {@link #FRONT_IP_LOOKUP_HOST} fails or returns no public
++     * address. It is the address used by MasterHttpRelayVPN-RUST as its default google_ip.
 +     */
 +    public static final String DEFAULT_FRONT_IP = "216.239.38.120";
++
++    /** How long a DNS answer for {@link #FRONT_IP_LOOKUP_HOST} is reused, in milliseconds. */
++    private static final long FRONT_IP_CACHE_MS = 10 * 60 * 1000L;
++
++    @Nullable
++    private static volatile String cachedFrontIp;
++    private static volatile long cachedFrontIpTime;
 +
 +    /** Hosts whose TLS connections are fronted; subdomains included. */
 +    private static final List<String> FRONTED_DOMAINS = Arrays.asList(
@@ -214,16 +229,52 @@ index 0000000..98f79df
 +        return Dns.SYSTEM.lookup(hostname);
 +    };
 +
-+    /** @return the Google front IP from the settings, or the default if none is set */
++    /**
++     * @return the IP set in the settings if there is one, otherwise the IP that
++     *         {@link #FRONT_IP_LOOKUP_HOST} resolves to
++     */
 +    public static String getFrontIp() {
 +        final Context context = appContext;
-+        if (context == null) {
-+            return DEFAULT_FRONT_IP;
++        String configured = "";
++        if (context != null) {
++            final String value = PreferenceManager.getDefaultSharedPreferences(context)
++                    .getString(context.getString(R.string.youtube_domain_fronting_ip_key), "");
++            configured = value == null ? "" : value.trim();
 +        }
-+        final String ip = PreferenceManager.getDefaultSharedPreferences(context)
-+                .getString(context.getString(R.string.youtube_domain_fronting_ip_key),
-+                        DEFAULT_FRONT_IP);
-+        return ip == null ? "" : ip.trim();
++        return configured.isEmpty() ? resolveFrontIp() : configured;
++    }
++
++    /**
++     * Resolves {@link #FRONT_IP_LOOKUP_HOST} with the system DNS and returns the first public IPv4
++     * address. Private and loopback answers are ignored, because the blocking DNS answers seen on
++     * some networks are private addresses. The result is cached for a few minutes.
++     */
++    private static String resolveFrontIp() {
++        final long now = System.currentTimeMillis();
++        final String cached = cachedFrontIp;
++        if (cached != null && now - cachedFrontIpTime < FRONT_IP_CACHE_MS) {
++            return cached;
++        }
++        String ip = DEFAULT_FRONT_IP;
++        try {
++            for (final InetAddress address : Dns.SYSTEM.lookup(FRONT_IP_LOOKUP_HOST)) {
++                if (address instanceof Inet4Address && isPublicAddress(address)) {
++                    ip = address.getHostAddress();
++                    break;
++                }
++            }
++        } catch (final UnknownHostException e) {
++            // Keep the default front IP.
++        }
++        cachedFrontIp = ip;
++        cachedFrontIpTime = now;
++        return ip;
++    }
++
++    private static boolean isPublicAddress(final InetAddress address) {
++        return !(address.isSiteLocalAddress() || address.isLoopbackAddress()
++                || address.isLinkLocalAddress() || address.isAnyLocalAddress()
++                || address.isMulticastAddress());
 +    }
 +
 +    /**
@@ -396,7 +447,7 @@ index d8efb39..af51be1 100644
      <string name="plugin_override_cookies_value_key" translatable="false">pipepipe_override_cookies_value</string>
      <string name="feed_check_livestreams_key" translatable="false">feed_check_livestreams</string>
 diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
-index 40dfe70..610262f 100644
+index 40dfe70..23c4fd7 100644
 --- a/app/src/main/res/values/strings.xml
 +++ b/app/src/main/res/values/strings.xml
 @@ -1309,6 +1309,10 @@ Only add repositories you trust.</string>
@@ -405,13 +456,13 @@ index 40dfe70..610262f 100644
  <string name="youtube_drc_summary">Reduce differences between quiet and loud sounds. Only available for some YouTube videos.</string>
 +<string name="youtube_domain_fronting_title">YouTube domain fronting</string>
 +<string name="youtube_domain_fronting_ip_title">Front IP address</string>
-+<string name="youtube_domain_fronting_ip_summary">Google front IP that YouTube connects to when fronting is on. Used instead of system DNS. Change it if this address is blocked.</string>
++<string name="youtube_domain_fronting_ip_summary">Google IP that YouTube connects to when fronting is on. Empty means the IP that www.google.com resolves to. Enter an IP to override it.</string>
 +<string name="youtube_domain_fronting_summary">Connect to YouTube through a Google front domain (SNI www.google.com) to get past SNI-based blocking. Applies to new connections; restart the app to apply to all. Needs a Google-reachable network.</string>
  <string name="plugin_token_title">Access token</string>
  <string name="plugin_token_summary">Enter the access token provided by the service.</string>
  <string name="feed_check_livestreams_title">Check for livestreams when updating the feed</string>
 diff --git a/app/src/main/res/xml/advanced_settings.xml b/app/src/main/res/xml/advanced_settings.xml
-index 67bd9bf..3eff81d 100644
+index 67bd9bf..8da4310 100644
 --- a/app/src/main/res/xml/advanced_settings.xml
 +++ b/app/src/main/res/xml/advanced_settings.xml
 @@ -32,6 +32,24 @@
@@ -427,7 +478,7 @@ index 67bd9bf..3eff81d 100644
 +                app:iconSpaceReserved="false" />
 +
 +        <EditTextPreference
-+                android:defaultValue="216.239.38.120"
++                android:defaultValue=""
 +                android:dependency="@string/youtube_domain_fronting_key"
 +                android:inputType="text"
 +                android:key="@string/youtube_domain_fronting_ip_key"
