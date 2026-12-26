@@ -1,4 +1,4 @@
-From 4fee9eee390155d6b39f0bc92bcfc71b436778d3 Mon Sep 17 00:00:00 2001
+From 1de894dde384339ea7009796fcea945322a9dcb2 Mon Sep 17 00:00:00 2001
 From: Arena Agent <agent@arena.ai>
 Date: Sat, 26 Dec 2026 18:43:06 +0000
 Subject: [PATCH] feat: built-in YouTube domain fronting (opt-in)
@@ -12,13 +12,13 @@ and the HttpsURLConnection-based YouTube playback data source.
 ---
  .../debug/java/org/schabi/newpipe/DebugApp.kt |   3 +-
  app/src/main/java/org/schabi/newpipe/App.java |   6 +-
- .../network/YoutubeDomainFronting.java        | 181 ++++++++++++++++++
- .../datasource/YoutubeHttpDataSource.java     |  12 +-
+ .../network/YoutubeDomainFronting.java        | 208 ++++++++++++++++++
+ .../datasource/YoutubeHttpDataSource.java     |  14 +-
  .../schabi/newpipe/util/PicassoHelper.java    |   3 +-
  app/src/main/res/values/settings_keys.xml     |   1 +
  app/src/main/res/values/strings.xml           |   2 +
  app/src/main/res/xml/advanced_settings.xml    |   8 +
- 8 files changed, 212 insertions(+), 4 deletions(-)
+ 8 files changed, 241 insertions(+), 4 deletions(-)
  create mode 100644 app/src/main/java/org/schabi/newpipe/network/YoutubeDomainFronting.java
 
 diff --git a/app/src/debug/java/org/schabi/newpipe/DebugApp.kt b/app/src/debug/java/org/schabi/newpipe/DebugApp.kt
@@ -75,10 +75,10 @@ index 98be76a..8c8196e 100644
      }
 diff --git a/app/src/main/java/org/schabi/newpipe/network/YoutubeDomainFronting.java b/app/src/main/java/org/schabi/newpipe/network/YoutubeDomainFronting.java
 new file mode 100644
-index 0000000..39d3b6c
+index 0000000..0f908a3
 --- /dev/null
 +++ b/app/src/main/java/org/schabi/newpipe/network/YoutubeDomainFronting.java
-@@ -0,0 +1,181 @@
+@@ -0,0 +1,208 @@
 +package org.schabi.newpipe.network;
 +
 +import android.content.Context;
@@ -97,12 +97,14 @@ index 0000000..39d3b6c
 +import java.util.List;
 +import java.util.Locale;
 +
++import javax.net.ssl.HostnameVerifier;
 +import javax.net.ssl.SSLSocketFactory;
 +import javax.net.ssl.TrustManager;
 +import javax.net.ssl.TrustManagerFactory;
 +import javax.net.ssl.X509TrustManager;
 +
 +import okhttp3.OkHttpClient;
++import okhttp3.internal.tls.OkHostnameVerifier;
 +
 +/**
 + * Domain fronting for YouTube.
@@ -138,6 +140,23 @@ index 0000000..39d3b6c
 +
 +    @Nullable
 +    private static volatile Context appContext;
++
++    /**
++     * Verifies the certificate of a fronted connection against {@link #FRONT_DOMAIN}, the name the
++     * TLS connection was actually made to. Google's edge presents a certificate for the front
++     * domain, which often does not list the YouTube hosts, so checking it against the real host
++     * fails. Other connections use OkHttp's default verifier.
++     *
++     * <p>Trust: the chain is still validated, but the name check is against the front domain, not
++     * the real host. The HTTP Host header is inside TLS, so this relies on the certificate of
++     * {@link #FRONT_DOMAIN} alone for authenticity.</p>
++     */
++    public static final HostnameVerifier HOSTNAME_VERIFIER = (host, session) -> {
++        if (isFrontedHost(host) && isEnabled()) {
++            return OkHostnameVerifier.INSTANCE.verify(FRONT_DOMAIN, session);
++        }
++        return OkHostnameVerifier.INSTANCE.verify(host, session);
++    };
 +
 +    private static final FrontingSSLSocketFactory SOCKET_FACTORY =
 +            new FrontingSSLSocketFactory((SSLSocketFactory) SSLSocketFactory.getDefault());
@@ -187,7 +206,8 @@ index 0000000..39d3b6c
 +            trustManagerFactory.init((KeyStore) null);
 +            final TrustManager[] trustManagers = trustManagerFactory.getTrustManagers();
 +            if (trustManagers.length == 1 && trustManagers[0] instanceof X509TrustManager) {
-+                builder.sslSocketFactory(SOCKET_FACTORY, (X509TrustManager) trustManagers[0]);
++                builder.sslSocketFactory(SOCKET_FACTORY, (X509TrustManager) trustManagers[0])
++                        .hostnameVerifier(HOSTNAME_VERIFIER);
 +            }
 +        } catch (final GeneralSecurityException e) {
 +            // Keep OkHttp's default TLS configuration: fronting is then simply not applied.
@@ -200,6 +220,13 @@ index 0000000..39d3b6c
 +     */
 +    public static SSLSocketFactory getSocketFactory() {
 +        return SOCKET_FACTORY;
++    }
++
++    /**
++     * @return the hostname verifier to install on {@code HttpsURLConnection}s for fronted hosts
++     */
++    public static HostnameVerifier getHostnameVerifier() {
++        return HOSTNAME_VERIFIER;
 +    }
 +
 +    /**
@@ -261,7 +288,7 @@ index 0000000..39d3b6c
 +    }
 +}
 diff --git a/app/src/main/java/org/schabi/newpipe/player/datasource/YoutubeHttpDataSource.java b/app/src/main/java/org/schabi/newpipe/player/datasource/YoutubeHttpDataSource.java
-index b98f3f3..2756eb4 100644
+index b98f3f3..34337b7 100644
 --- a/app/src/main/java/org/schabi/newpipe/player/datasource/YoutubeHttpDataSource.java
 +++ b/app/src/main/java/org/schabi/newpipe/player/datasource/YoutubeHttpDataSource.java
 @@ -53,6 +53,7 @@ import org.schabi.newpipe.extractor.stream.AudioStream;
@@ -281,7 +308,7 @@ index b98f3f3..2756eb4 100644
  /**
   * An {@link HttpDataSource} that uses Android's {@link HttpURLConnection}, based on
   * {@link com.google.android.exoplayer2.upstream.DefaultHttpDataSource}, for YouTube streams.
-@@ -803,7 +806,14 @@ public final class YoutubeHttpDataSource extends BaseDataSource implements HttpD
+@@ -803,7 +806,16 @@ public final class YoutubeHttpDataSource extends BaseDataSource implements HttpD
       * @return an {@link HttpURLConnection} created with the {@code url}
       */
      private HttpURLConnection openConnection(@NonNull final URL url) throws IOException {
@@ -292,6 +319,8 @@ index b98f3f3..2756eb4 100644
 +                && YoutubeDomainFronting.isEnabled()) {
 +            ((HttpsURLConnection) connection)
 +                    .setSSLSocketFactory(YoutubeDomainFronting.getSocketFactory());
++            ((HttpsURLConnection) connection)
++                    .setHostnameVerifier(YoutubeDomainFronting.getHostnameVerifier());
 +        }
 +        return connection;
      }
