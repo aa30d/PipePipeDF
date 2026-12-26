@@ -19,7 +19,7 @@ git am ../patches/PipePipeClient/0001-feat-built-in-YouTube-domain-fronting-opt-
 ### What it does
 
 * Adds an opt-in switch, **Settings → Advanced → YouTube domain fronting** (off by default).
-* When on, TLS connections to YouTube and Google hosts are opened with SNI `www.google.com`. The host list is the `SNI_REWRITE_SUFFIXES` list from MasterHttpRelayVPN-RUST, plus `googlevideo.com` and `youtubei.googleapis.com`. The HTTP `Host` header and certificate check still use the real host (see the note below), so no user CA or local MITM proxy is needed.
+* When on, TLS connections to YouTube and Google hosts are opened with SNI `www.google.com`. The host list is the `SNI_REWRITE_SUFFIXES` list from MasterHttpRelayVPN-RUST, plus `youtubei.googleapis.com`. `googlevideo.com` is excluded: the front returns 421 for its video nodes, which broke SABR playback. The HTTP `Host` header and certificate check still use the real host (see the note below), so no user CA or local MITM proxy is needed.
 * Covers the extractor/API OkHttp client (`App.getDownloader`, and the debug build's client),
   Picasso thumbnails (`PicassoHelper`) and the HttpsURLConnection-based playback source
   (`YoutubeHttpDataSource`).
@@ -42,6 +42,5 @@ edge. Only the Java syntax (via a Python parser) and the XML were checked. Befor
   is poisoned, the connection goes to the wrong IP.
 * **Front domain is fixed** at `www.google.com`. Google can block a single front, and there is no
   fallback list.
-* **`googlevideo.com` is untested.** It is included, but may not be served through the same front.
 * Toggling the switch affects new connections. Pooled connections keep the old SNI until closed.
 * The new strings have English text only. Other locales fall back to English.
