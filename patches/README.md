@@ -20,7 +20,7 @@ git am ../patches/PipePipeClient/0001-feat-built-in-YouTube-domain-fronting-opt-
 
 * Adds an opt-in switch, **Settings → Advanced → YouTube domain fronting** (off by default).
 * When on, TLS connections to `youtube.com`, `youtu.be`, `youtube-nocookie.com`, `ytimg.com`,
-  `ggpht.com` and `googlevideo.com` are opened with SNI `www.google.com`. The HTTP `Host` header
+  `ggpht.com`, `googlevideo.com` and `youtubei.googleapis.com` are opened with SNI `www.google.com`. The HTTP `Host` header
   and the certificate check still use the real host, so no user CA or local MITM proxy is needed.
 * Covers the extractor/API OkHttp client (`App.getDownloader`, and the debug build's client),
   Picasso thumbnails (`PicassoHelper`) and the HttpsURLConnection-based playback source
