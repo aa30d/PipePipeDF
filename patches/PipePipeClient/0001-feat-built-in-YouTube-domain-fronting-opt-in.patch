@@ -1,4 +1,4 @@
-From f4606f8680a1ef26002c5d33f32940ba1ea54e52 Mon Sep 17 00:00:00 2001
+From 78e40eee3a857090a3fb1e95ee1643829e85f98d Mon Sep 17 00:00:00 2001
 From: Arena Agent <agent@arena.ai>
 Date: Sat, 26 Dec 2026 18:43:06 +0000
 Subject: [PATCH] feat: built-in YouTube domain fronting (opt-in)
@@ -12,13 +12,13 @@ and the HttpsURLConnection-based YouTube playback data source.
 ---
  .../debug/java/org/schabi/newpipe/DebugApp.kt |   3 +-
  app/src/main/java/org/schabi/newpipe/App.java |   6 +-
- .../network/YoutubeDomainFronting.java        | 295 ++++++++++++++++++
+ .../network/YoutubeDomainFronting.java        | 312 ++++++++++++++++++
  .../datasource/YoutubeHttpDataSource.java     |  14 +-
  .../schabi/newpipe/util/PicassoHelper.java    |   3 +-
  app/src/main/res/values/settings_keys.xml     |   2 +
  app/src/main/res/values/strings.xml           |   4 +
- app/src/main/res/xml/advanced_settings.xml    |  18 ++
- 8 files changed, 341 insertions(+), 4 deletions(-)
+ app/src/main/res/xml/advanced_settings.xml    |  18 +
+ 8 files changed, 358 insertions(+), 4 deletions(-)
  create mode 100644 app/src/main/java/org/schabi/newpipe/network/YoutubeDomainFronting.java
 
 diff --git a/app/src/debug/java/org/schabi/newpipe/DebugApp.kt b/app/src/debug/java/org/schabi/newpipe/DebugApp.kt
@@ -75,10 +75,10 @@ index 98be76a..8c8196e 100644
      }
 diff --git a/app/src/main/java/org/schabi/newpipe/network/YoutubeDomainFronting.java b/app/src/main/java/org/schabi/newpipe/network/YoutubeDomainFronting.java
 new file mode 100644
-index 0000000..7d309ec
+index 0000000..c32d95b
 --- /dev/null
 +++ b/app/src/main/java/org/schabi/newpipe/network/YoutubeDomainFronting.java
-@@ -0,0 +1,295 @@
+@@ -0,0 +1,312 @@
 +package org.schabi.newpipe.network;
 +
 +import android.content.Context;
@@ -154,11 +154,28 @@ index 0000000..7d309ec
 +
 +    /** Hosts whose TLS connections are fronted; subdomains included. */
 +    private static final List<String> FRONTED_DOMAINS = Arrays.asList(
++            // Same suffixes as MasterHttpRelayVPN-RUST's SNI_REWRITE_SUFFIXES
++            "google.com",
++            "gstatic.com",
++            "googleusercontent.com",
++            "googleapis.com",
++            "ggpht.com",
 +            "youtube.com",
 +            "youtu.be",
 +            "youtube-nocookie.com",
 +            "ytimg.com",
-+            "ggpht.com",
++            "gvt1.com",
++            "gvt2.com",
++            "doubleclick.net",
++            "googlesyndication.com",
++            "googleadservices.com",
++            "google-analytics.com",
++            "googletagmanager.com",
++            "googletagservices.com",
++            "fonts.googleapis.com",
++            "blogspot.com",
++            "blogger.com",
++            // Not in RUST's list: video chunk CDN, kept for direct playback
 +            "googlevideo.com",
 +            "youtubei.googleapis.com");
 +
