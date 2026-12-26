@@ -1,4 +1,4 @@
-From 78e40eee3a857090a3fb1e95ee1643829e85f98d Mon Sep 17 00:00:00 2001
+From d90fd7bbd41e9c6dc7cfcbb235cef45836e75988 Mon Sep 17 00:00:00 2001
 From: Arena Agent <agent@arena.ai>
 Date: Sat, 26 Dec 2026 18:43:06 +0000
 Subject: [PATCH] feat: built-in YouTube domain fronting (opt-in)
@@ -75,7 +75,7 @@ index 98be76a..8c8196e 100644
      }
 diff --git a/app/src/main/java/org/schabi/newpipe/network/YoutubeDomainFronting.java b/app/src/main/java/org/schabi/newpipe/network/YoutubeDomainFronting.java
 new file mode 100644
-index 0000000..c32d95b
+index 0000000..a5ed695
 --- /dev/null
 +++ b/app/src/main/java/org/schabi/newpipe/network/YoutubeDomainFronting.java
 @@ -0,0 +1,312 @@
@@ -175,8 +175,8 @@ index 0000000..c32d95b
 +            "fonts.googleapis.com",
 +            "blogspot.com",
 +            "blogger.com",
-+            // Not in RUST's list: video chunk CDN, kept for direct playback
-+            "googlevideo.com",
++            // Not "googlevideo.com": the GFE front answers 421 Misdirected Request for its
++            // rrN---*.googlevideo.com nodes, which breaks SABR playback.
 +            "youtubei.googleapis.com");
 +
 +    @Nullable
