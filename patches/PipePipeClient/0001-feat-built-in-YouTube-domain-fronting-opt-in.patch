@@ -1,0 +1,367 @@
+From 4fee9eee390155d6b39f0bc92bcfc71b436778d3 Mon Sep 17 00:00:00 2001
+From: Arena Agent <agent@arena.ai>
+Date: Sat, 26 Dec 2026 18:43:06 +0000
+Subject: [PATCH] feat: built-in YouTube domain fronting (opt-in)
+
+Adds an opt-in 'YouTube domain fronting' switch in advanced settings. When
+enabled, TLS connections to YouTube-owned hosts (youtube.com, youtu.be,
+youtube-nocookie.com, ytimg.com, ggpht.com, googlevideo.com) are opened with
+SNI www.google.com while the Host header and certificate checks still use the
+real host. Applied to the extractor/API OkHttp client, Picasso image loading
+and the HttpsURLConnection-based YouTube playback data source.
+---
+ .../debug/java/org/schabi/newpipe/DebugApp.kt |   3 +-
+ app/src/main/java/org/schabi/newpipe/App.java |   6 +-
+ .../network/YoutubeDomainFronting.java        | 181 ++++++++++++++++++
+ .../datasource/YoutubeHttpDataSource.java     |  12 +-
+ .../schabi/newpipe/util/PicassoHelper.java    |   3 +-
+ app/src/main/res/values/settings_keys.xml     |   1 +
+ app/src/main/res/values/strings.xml           |   2 +
+ app/src/main/res/xml/advanced_settings.xml    |   8 +
+ 8 files changed, 212 insertions(+), 4 deletions(-)
+ create mode 100644 app/src/main/java/org/schabi/newpipe/network/YoutubeDomainFronting.java
+
+diff --git a/app/src/debug/java/org/schabi/newpipe/DebugApp.kt b/app/src/debug/java/org/schabi/newpipe/DebugApp.kt
+index cc880c9..bee0223 100644
+--- a/app/src/debug/java/org/schabi/newpipe/DebugApp.kt
++++ b/app/src/debug/java/org/schabi/newpipe/DebugApp.kt
+@@ -8,6 +8,7 @@ import leakcanary.LeakCanary
+ import okhttp3.OkHttpClient
+ import org.acra.ACRA
+ import org.schabi.newpipe.extractor.downloader.Downloader
++import org.schabi.newpipe.network.YoutubeDomainFronting
+ 
+ class DebugApp : App() {
+     override fun onCreate() {
+@@ -33,7 +34,7 @@ class DebugApp : App() {
+ 
+     override fun getDownloader(): Downloader {
+         val downloader = DownloaderImpl.init(
+-            OkHttpClient.Builder()
++            YoutubeDomainFronting.configure(OkHttpClient.Builder())
+                 .addNetworkInterceptor(StethoInterceptor())
+         )
+         setCookiesToDownloader(downloader)
+diff --git a/app/src/main/java/org/schabi/newpipe/App.java b/app/src/main/java/org/schabi/newpipe/App.java
+index 98be76a..8c8196e 100644
+--- a/app/src/main/java/org/schabi/newpipe/App.java
++++ b/app/src/main/java/org/schabi/newpipe/App.java
+@@ -24,6 +24,7 @@ import org.acra.config.CoreConfigurationBuilder;
+ import org.schabi.newpipe.error.ChallengeCookies;
+ import org.schabi.newpipe.extractor.NewPipe;
+ import org.schabi.newpipe.extractor.downloader.Downloader;
++import org.schabi.newpipe.network.YoutubeDomainFronting;
+ import org.schabi.newpipe.extractor.services.youtube.YoutubeApiDecoder;
+ import org.schabi.newpipe.ktx.ExceptionUtils;
+ import org.schabi.newpipe.plugin.PluginManager;
+@@ -129,6 +130,8 @@ public class App extends MultiDexApplication {
+         // Initialize Android Auto component state based on preference
+         DeviceUtils.updateAndroidAutoComponentState(this);
+ 
++        YoutubeDomainFronting.init(this);
++
+         NewPipe.init(getDownloader(),
+             Localization.getPreferredLocalization(this),
+             Localization.getPreferredContentCountry(this));
+@@ -261,7 +264,8 @@ public class App extends MultiDexApplication {
+ 
+ 
+     protected Downloader getDownloader() {
+-        final DownloaderImpl downloader = DownloaderImpl.init(null);
++        final DownloaderImpl downloader = DownloaderImpl.init(
++                YoutubeDomainFronting.configure(new okhttp3.OkHttpClient.Builder()));
+         setCookiesToDownloader(downloader);
+         return downloader;
+     }
+diff --git a/app/src/main/java/org/schabi/newpipe/network/YoutubeDomainFronting.java b/app/src/main/java/org/schabi/newpipe/network/YoutubeDomainFronting.java
+new file mode 100644
+index 0000000..39d3b6c
+--- /dev/null
++++ b/app/src/main/java/org/schabi/newpipe/network/YoutubeDomainFronting.java
+@@ -0,0 +1,181 @@
++package org.schabi.newpipe.network;
++
++import android.content.Context;
++
++import androidx.annotation.Nullable;
++import androidx.preference.PreferenceManager;
++
++import org.schabi.newpipe.R;
++
++import java.io.IOException;
++import java.net.InetAddress;
++import java.net.Socket;
++import java.security.GeneralSecurityException;
++import java.security.KeyStore;
++import java.util.Arrays;
++import java.util.List;
++import java.util.Locale;
++
++import javax.net.ssl.SSLSocketFactory;
++import javax.net.ssl.TrustManager;
++import javax.net.ssl.TrustManagerFactory;
++import javax.net.ssl.X509TrustManager;
++
++import okhttp3.OkHttpClient;
++
++/**
++ * Domain fronting for YouTube.
++ *
++ * <p>When enabled, a TLS connection to a YouTube-owned host is opened with a different Server Name
++ * Indication (SNI), {@link #FRONT_DOMAIN}, while the HTTP {@code Host} header still names the real
++ * host. Censors that filter on SNI only see a connection to the front domain. The certificate is
++ * still validated against the real host name by OkHttp and {@code HttpsURLConnection}, so no user
++ * certificate or local MITM proxy is needed.</p>
++ *
++ * <p>The SNI is replaced at the point where the TLS socket is created: OkHttp and the JDK both
++ * derive the SNI from the {@code host} argument of
++ * {@link SSLSocketFactory#createSocket(Socket, String, int, boolean)}. That argument is the only
++ * place where the front name is passed, so the wrapper below swaps it there.</p>
++ *
++ * <p>Works only when the front domain is reachable and Google's edge serves the real host for the
++ * fronted connection. The switch is read per new connection, so existing pooled connections keep
++ * their old SNI until they close.</p>
++ */
++public final class YoutubeDomainFronting {
++
++    /** Domain sent as SNI in place of the real host. */
++    public static final String FRONT_DOMAIN = "www.google.com";
++
++    /** Hosts whose TLS connections are fronted; subdomains included. */
++    private static final List<String> FRONTED_DOMAINS = Arrays.asList(
++            "youtube.com",
++            "youtu.be",
++            "youtube-nocookie.com",
++            "ytimg.com",
++            "ggpht.com",
++            "googlevideo.com");
++
++    @Nullable
++    private static volatile Context appContext;
++
++    private static final FrontingSSLSocketFactory SOCKET_FACTORY =
++            new FrontingSSLSocketFactory((SSLSocketFactory) SSLSocketFactory.getDefault());
++
++    private YoutubeDomainFronting() {
++    }
++
++    /**
++     * Must be called once with any context before connections are made, so the switch can be read.
++     */
++    public static void init(final Context context) {
++        appContext = context.getApplicationContext();
++    }
++
++    /** @return whether the user enabled YouTube domain fronting in the settings */
++    public static boolean isEnabled() {
++        final Context context = appContext;
++        return context != null && PreferenceManager.getDefaultSharedPreferences(context)
++                .getBoolean(context.getString(R.string.youtube_domain_fronting_key), false);
++    }
++
++    /** @return whether {@code host} is a YouTube-owned host that should be fronted */
++    public static boolean isFrontedHost(@Nullable final String host) {
++        if (host == null) {
++            return false;
++        }
++        final String lowerHost = host.toLowerCase(Locale.ROOT);
++        for (final String domain : FRONTED_DOMAINS) {
++            if (lowerHost.equals(domain) || lowerHost.endsWith("." + domain)) {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    /**
++     * Installs the fronting socket factory on an OkHttp client builder. The factory does nothing
++     * unless the switch is on, so it is safe to install unconditionally.
++     *
++     * @param builder the builder to modify
++     * @return the same builder, for chaining
++     */
++    public static OkHttpClient.Builder configure(final OkHttpClient.Builder builder) {
++        try {
++            final TrustManagerFactory trustManagerFactory =
++                    TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
++            trustManagerFactory.init((KeyStore) null);
++            final TrustManager[] trustManagers = trustManagerFactory.getTrustManagers();
++            if (trustManagers.length == 1 && trustManagers[0] instanceof X509TrustManager) {
++                builder.sslSocketFactory(SOCKET_FACTORY, (X509TrustManager) trustManagers[0]);
++            }
++        } catch (final GeneralSecurityException e) {
++            // Keep OkHttp's default TLS configuration: fronting is then simply not applied.
++        }
++        return builder;
++    }
++
++    /**
++     * @return the socket factory to install on {@code HttpsURLConnection}s for fronted hosts
++     */
++    public static SSLSocketFactory getSocketFactory() {
++        return SOCKET_FACTORY;
++    }
++
++    /**
++     * Delegates to the platform factory, but uses {@link #FRONT_DOMAIN} as the peer host, and so
++     * as SNI, when a fronted host is connected and the switch is on. Other hosts pass through.
++     */
++    private static final class FrontingSSLSocketFactory extends SSLSocketFactory {
++        private final SSLSocketFactory delegate;
++
++        FrontingSSLSocketFactory(final SSLSocketFactory delegate) {
++            this.delegate = delegate;
++        }
++
++        @Override
++        public String[] getDefaultCipherSuites() {
++            return delegate.getDefaultCipherSuites();
++        }
++
++        @Override
++        public String[] getSupportedCipherSuites() {
++            return delegate.getSupportedCipherSuites();
++        }
++
++        @Override
++        public Socket createSocket(final Socket socket, final String host, final int port,
++                                   final boolean autoClose) throws IOException {
++            if (isFrontedHost(host) && isEnabled()) {
++                // The name passed here becomes the SNI. Hostname verification is done by the
++                // caller against `host`, not against this name, so the certificate must still
++                // be valid for the real host.
++                return delegate.createSocket(socket, FRONT_DOMAIN, port, autoClose);
++            }
++            return delegate.createSocket(socket, host, port, autoClose);
++        }
++
++        @Override
++        public Socket createSocket(final String host, final int port) throws IOException {
++            return delegate.createSocket(host, port);
++        }
++
++        @Override
++        public Socket createSocket(final String host, final int port,
++                                   final InetAddress localHost, final int localPort)
++                throws IOException {
++            return delegate.createSocket(host, port, localHost, localPort);
++        }
++
++        @Override
++        public Socket createSocket(final InetAddress host, final int port) throws IOException {
++            return delegate.createSocket(host, port);
++        }
++
++        @Override
++        public Socket createSocket(final InetAddress host, final int port,
++                                   final InetAddress localHost, final int localPort)
++                throws IOException {
++            return delegate.createSocket(host, port, localHost, localPort);
++        }
++    }
++}
+diff --git a/app/src/main/java/org/schabi/newpipe/player/datasource/YoutubeHttpDataSource.java b/app/src/main/java/org/schabi/newpipe/player/datasource/YoutubeHttpDataSource.java
+index b98f3f3..2756eb4 100644
+--- a/app/src/main/java/org/schabi/newpipe/player/datasource/YoutubeHttpDataSource.java
++++ b/app/src/main/java/org/schabi/newpipe/player/datasource/YoutubeHttpDataSource.java
+@@ -53,6 +53,7 @@ import org.schabi.newpipe.extractor.stream.AudioStream;
+ import org.schabi.newpipe.extractor.stream.StreamInfo;
+ import org.schabi.newpipe.extractor.stream.VideoStream;
+ import org.schabi.newpipe.extractor.utils.Utils;
++import org.schabi.newpipe.network.YoutubeDomainFronting;
+ import org.schabi.newpipe.util.SerializedCache;
+ 
+ import java.io.IOException;
+@@ -64,6 +65,8 @@ import java.net.*;
+ import java.util.*;
+ import java.util.zip.GZIPInputStream;
+ 
++import javax.net.ssl.HttpsURLConnection;
++
+ /**
+  * An {@link HttpDataSource} that uses Android's {@link HttpURLConnection}, based on
+  * {@link com.google.android.exoplayer2.upstream.DefaultHttpDataSource}, for YouTube streams.
+@@ -803,7 +806,14 @@ public final class YoutubeHttpDataSource extends BaseDataSource implements HttpD
+      * @return an {@link HttpURLConnection} created with the {@code url}
+      */
+     private HttpURLConnection openConnection(@NonNull final URL url) throws IOException {
+-        return (HttpURLConnection) url.openConnection();
++        final HttpURLConnection connection = (HttpURLConnection) url.openConnection();
++        if (connection instanceof HttpsURLConnection
++                && YoutubeDomainFronting.isFrontedHost(url.getHost())
++                && YoutubeDomainFronting.isEnabled()) {
++            ((HttpsURLConnection) connection)
++                    .setSSLSocketFactory(YoutubeDomainFronting.getSocketFactory());
++        }
++        return connection;
+     }
+ 
+     /**
+diff --git a/app/src/main/java/org/schabi/newpipe/util/PicassoHelper.java b/app/src/main/java/org/schabi/newpipe/util/PicassoHelper.java
+index 048f0a7..3ef54d8 100644
+--- a/app/src/main/java/org/schabi/newpipe/util/PicassoHelper.java
++++ b/app/src/main/java/org/schabi/newpipe/util/PicassoHelper.java
+@@ -29,6 +29,7 @@ import java.util.function.Consumer;
+ 
+ import okhttp3.Interceptor;
+ import okhttp3.OkHttpClient;
++import org.schabi.newpipe.network.YoutubeDomainFronting;
+ import okhttp3.Request;
+ import okhttp3.Response;
+ 
+@@ -95,7 +96,7 @@ public final class PicassoHelper {
+ 
+     public static void init(final Context context) {
+         picassoCache = new LruCache(512 * 1024 * 1024);
+-        picassoDownloaderClient = new OkHttpClient.Builder()
++        picassoDownloaderClient = YoutubeDomainFronting.configure(new OkHttpClient.Builder())
+                 .cache(new okhttp3.Cache(new File(context.getExternalCacheDir(), "picasso"),
+                         512 * 1024 * 1024))
+                 // this should already be the default timeout in OkHttp3, but just to be sure...
+diff --git a/app/src/main/res/values/settings_keys.xml b/app/src/main/res/values/settings_keys.xml
+index d8efb39..e2c6bc9 100644
+--- a/app/src/main/res/values/settings_keys.xml
++++ b/app/src/main/res/values/settings_keys.xml
+@@ -1910,6 +1910,7 @@
+     <string name="logout_keep_webview_session_key">logout_keep_webview_session</string>
+     <string name="login_session_refresh_time_key">login_session_refresh_time</string>
+     <string name="youtube_drc_key" translatable="false">youtube_drc</string>
++    <string name="youtube_domain_fronting_key" translatable="false">youtube_domain_fronting</string>
+     <string name="plugin_override_cookies_key" translatable="false">pipepipe_override_cookies</string>
+     <string name="plugin_override_cookies_value_key" translatable="false">pipepipe_override_cookies_value</string>
+     <string name="feed_check_livestreams_key" translatable="false">feed_check_livestreams</string>
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index 40dfe70..e3e981f 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -1309,6 +1309,8 @@ Only add repositories you trust.</string>
+ <string name="plugin_revoked_reason">Withdrawn by the repository maintainers: %1$s. Uninstall it.</string>
+ <string name="youtube_drc_title">Stable volume (DRC)</string>
+ <string name="youtube_drc_summary">Reduce differences between quiet and loud sounds. Only available for some YouTube videos.</string>
++<string name="youtube_domain_fronting_title">YouTube domain fronting</string>
++<string name="youtube_domain_fronting_summary">Connect to YouTube through a Google front domain (SNI www.google.com) to get past SNI-based blocking. Applies to new connections; restart the app to apply to all. Needs a Google-reachable network.</string>
+ <string name="plugin_token_title">Access token</string>
+ <string name="plugin_token_summary">Enter the access token provided by the service.</string>
+ <string name="feed_check_livestreams_title">Check for livestreams when updating the feed</string>
+diff --git a/app/src/main/res/xml/advanced_settings.xml b/app/src/main/res/xml/advanced_settings.xml
+index 67bd9bf..2378e6d 100644
+--- a/app/src/main/res/xml/advanced_settings.xml
++++ b/app/src/main/res/xml/advanced_settings.xml
+@@ -32,6 +32,14 @@
+                 app:singleLineTitle="false"
+                 app:iconSpaceReserved="false" />
+ 
++        <SwitchPreferenceCompat
++                android:defaultValue="false"
++                android:key="@string/youtube_domain_fronting_key"
++                android:summary="@string/youtube_domain_fronting_summary"
++                android:title="@string/youtube_domain_fronting_title"
++                app:singleLineTitle="false"
++                app:iconSpaceReserved="false" />
++
+         <SwitchPreferenceCompat
+                 android:defaultValue="false"
+                 android:key="@string/youtube_drc_key"
+-- 
+2.39.5
+
