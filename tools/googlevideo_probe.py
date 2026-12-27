@@ -4,10 +4,8 @@
 Steps:
   1. Collect googlevideo hostnames: the default redirector name, --name, and any
      *.googlevideo.com names found in --log files.
-  2. Resolve them over DNS-over-HTTPS (DoH). By default dns.google is reached by domain
-     fronting: TCP to a Google front IP, TLS SNI www.google.com, HTTP Host dns.google.
-     Use --doh-mode direct to skip fronting. The system DNS answer is printed as well,
-     so a poisoned answer is visible.
+  2. Resolve them over DNS-over-HTTPS (DoH) at --doh-url (default https://3.11i.eu/dns-query).
+     The system DNS answer is printed as well, so a poisoned answer is visible.
   3. Probe every candidate IP (DoH answers, system DNS answers, and --ip) with:
        - TCP connect to ip:443
        - TLS with SNI = the googlevideo name (this may be filtered)
@@ -16,7 +14,7 @@ Steps:
      googlevideo node. Certificate chains are checked; hostnames are not.
 
 Example:
-  python3 googlevideo_probe.py --front-ip 216.239.38.120 --log app.log --ip 1.2.3.4
+  python3 googlevideo_probe.py --log app.log --ip 1.2.3.4
 
 Run it on the network you want to test and paste the output back.
 """
@@ -29,11 +27,11 @@ import socket
 import ssl
 import sys
 import urllib.parse
+import urllib.request
 
 DEFAULT_NAMES = ["redirector.googlevideo.com"]
-DEFAULT_FRONT_IP = "216.239.38.120"
+DEFAULT_DOH_URL = "https://3.11i.eu/dns-query"
 FRONT_SNI = "www.google.com"
-DOH_NAME = "dns.google"
 NAME_RE = re.compile(r"\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.googlevideo\.com\b", re.IGNORECASE)
 
 
@@ -93,13 +91,12 @@ def dechunk(body):
         rest = rest[size + 2:]
 
 
-def http_response(tls, host, path, extra_headers=""):
+def http_response(tls, host, path):
     """Send an HTTP/1.0 GET and return (status_line, body)."""
     req = (
         f"GET {path} HTTP/1.0\r\n"
         f"Host: {host}\r\n"
         "User-Agent: googlevideo-probe/1.0\r\n"
-        f"{extra_headers}"
         "Connection: close\r\n\r\n"
     ).encode("ascii")
     tls.sendall(req)
@@ -111,23 +108,16 @@ def http_response(tls, host, path, extra_headers=""):
     return status, body
 
 
-def doh_query(name, front_ip, mode, timeout):
-    """Return the IPv4 answers for name from dns.google over DoH."""
-    if mode == "front":
-        target, sni = front_ip, FRONT_SNI
-    else:
-        target, sni = socket.gethostbyname(DOH_NAME), DOH_NAME
-    path = "/resolve?name=" + urllib.parse.quote(name) + "&type=A"
-    tls = tls_connect(target, sni, timeout, verify_hostname=True)
-    try:
-        status, body = http_response(
-            tls, DOH_NAME, path, extra_headers="Accept: application/dns-json\r\n"
-        )
-    finally:
-        tls.close()
-    parts = status.split()
-    if len(parts) < 2 or parts[1] != "200":
-        raise RuntimeError(f"DoH HTTP status: {status}")
+def doh_query(name, doh_url, timeout):
+    """Return the IPv4 answers for name from a JSON DNS-over-HTTPS endpoint."""
+    sep = "&" if "?" in doh_url else "?"
+    url = doh_url + sep + "name=" + urllib.parse.quote(name) + "&type=A"
+    req = urllib.request.Request(url, headers={
+        "Accept": "application/dns-json",
+        "User-Agent": "googlevideo-probe/1.0",
+    })
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        body = resp.read()
     answer = json.loads(body.decode("utf-8", "replace"))
     return [a["data"] for a in answer.get("Answer", []) if a.get("type") == 1]
 
@@ -180,10 +170,8 @@ def main():
                         help="file to search for googlevideo hostnames (repeatable)")
     parser.add_argument("--ip", action="append", default=[],
                         help="extra IP to probe for every name (repeatable)")
-    parser.add_argument("--front-ip", default=DEFAULT_FRONT_IP,
-                        help="Google front IP used to reach dns.google (default: %(default)s)")
-    parser.add_argument("--doh-mode", choices=["front", "direct"], default="front",
-                        help="front: domain-front dns.google (default); direct: plain TLS to dns.google")
+    parser.add_argument("--doh-url", default=DEFAULT_DOH_URL,
+                        help="JSON DNS-over-HTTPS endpoint (default: %(default)s)")
     parser.add_argument("--timeout", type=float, default=6.0, help="seconds per network step")
     parser.add_argument("--workers", type=int, default=16, help="parallel probes")
     args = parser.parse_args()
@@ -200,15 +188,15 @@ def main():
     for name in names:
         print("  " + name)
 
-    print(f"== 2. DNS (DoH via {args.doh_mode}, front IP {args.front_ip})")
+    print(f"== 2. DNS (DoH at {args.doh_url})")
     pairs = []
     for name in names:
         try:
-            doh_ips = doh_query(name, args.front_ip, args.doh_mode, args.timeout)
+            doh_ips = doh_query(name, args.doh_url, args.timeout)
             doh_line = ",".join(doh_ips) if doh_ips else "no answer"
         except Exception as exc:
             doh_ips = []
-            doh_line = "failed: " + (classify(exc) if isinstance(exc, OSError) else str(exc))
+            doh_line = "failed: " + str(exc)
         sys_ips, sys_err = system_dns(name)
         sys_line = ",".join(sys_ips) if sys_ips else ("failed: " + sys_err if sys_err else "no answer")
         print(f"  {name}\n    DoH:    {doh_line}\n    system: {sys_line}")
