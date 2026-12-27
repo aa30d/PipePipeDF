@@ -5,7 +5,9 @@ Steps:
   1. Collect googlevideo hostnames: the default redirector name, --name, and any
      *.googlevideo.com names found in --log files.
   2. Resolve them over DNS-over-HTTPS (DoH) at --doh-url (default https://3.11i.eu/dns-query).
-     The system DNS answer is printed as well, so a poisoned answer is visible.
+     The JSON API is tried first, then the RFC 8484 wire format. The system DNS answer is
+     printed as well. Only public IPv4 answers are kept; private ones (10.x, 192.168.x, ...)
+     are shown as ignored and never probed.
   3. Probe every candidate IP (DoH answers, system DNS answers, and --ip) with:
        - TCP connect to ip:443
        - TLS with SNI = the googlevideo name (this may be filtered)
@@ -20,8 +22,11 @@ Run it on the network you want to test and paste the output back.
 """
 
 import argparse
+import base64
 import concurrent.futures
+import ipaddress
 import json
+import random
 import re
 import socket
 import ssl
@@ -108,18 +113,140 @@ def http_response(tls, host, path):
     return status, body
 
 
-def doh_query(name, doh_url, timeout):
-    """Return the IPv4 answers for name from a JSON DNS-over-HTTPS endpoint."""
+def _doh_get(doh_url, query, accept, timeout):
     sep = "&" if "?" in doh_url else "?"
-    url = doh_url + sep + "name=" + urllib.parse.quote(name) + "&type=A"
-    req = urllib.request.Request(url, headers={
-        "Accept": "application/dns-json",
+    req = urllib.request.Request(doh_url + sep + query, headers={
+        "Accept": accept,
         "User-Agent": "googlevideo-probe/1.0",
     })
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        body = resp.read()
+        return resp.read()
+
+
+def doh_json_query(name, doh_url, timeout):
+    """A record answers from a JSON DNS-over-HTTPS API (?name=&type=A)."""
+    body = _doh_get(doh_url, "name=" + urllib.parse.quote(name) + "&type=A",
+                    "application/dns-json", timeout)
     answer = json.loads(body.decode("utf-8", "replace"))
     return [a["data"] for a in answer.get("Answer", []) if a.get("type") == 1]
+
+
+def encode_name(name):
+    out = bytearray()
+    for label in name.rstrip(".").split("."):
+        raw = label.encode("ascii")
+        if not raw or len(raw) > 63:
+            raise ValueError("bad DNS label in " + name)
+        out.append(len(raw))
+        out += raw
+    out.append(0)
+    return bytes(out)
+
+
+def build_query(name):
+    """A DNS query packet for an A record with recursion desired."""
+    header = random.randrange(0, 65536).to_bytes(2, "big")
+    header += b"\x01\x00" + b"\x00\x01" + b"\x00\x00" + b"\x00\x00" + b"\x00\x00"
+    return header + encode_name(name) + b"\x00\x01\x00\x01"
+
+
+def read_name(data, off):
+    """Read a (possibly compressed) DNS name. Returns (name, offset after the name)."""
+    labels = []
+    end = None
+    hops = 0
+    while True:
+        if off >= len(data):
+            raise ValueError("truncated DNS name")
+        length = data[off]
+        if length & 0xC0 == 0xC0:
+            if end is None:
+                end = off + 2
+            off = ((length & 0x3F) << 8) | data[off + 1]
+            hops += 1
+            if hops > 20:
+                raise ValueError("DNS compression loop")
+            continue
+        if length == 0:
+            if end is None:
+                end = off + 1
+            return ".".join(labels), end
+        labels.append(data[off + 1:off + 1 + length].decode("ascii", "replace"))
+        off += 1 + length
+
+
+def parse_a_answers(data):
+    """Return (rcode, [IPv4 addresses]) from a DNS response packet."""
+    if len(data) < 12:
+        raise ValueError("short DNS response")
+    rcode = data[3] & 0x0F
+    qdcount = int.from_bytes(data[4:6], "big")
+    ancount = int.from_bytes(data[6:8], "big")
+    off = 12
+    for _ in range(qdcount):
+        _, off = read_name(data, off)
+        off += 4
+    ips = []
+    for _ in range(ancount):
+        _, off = read_name(data, off)
+        if off + 10 > len(data):
+            raise ValueError("truncated DNS answer")
+        rtype = int.from_bytes(data[off:off + 2], "big")
+        rdlength = int.from_bytes(data[off + 8:off + 10], "big")
+        off += 10
+        rdata = data[off:off + rdlength]
+        if rtype == 1 and rdlength == 4:
+            ips.append(".".join(str(b) for b in rdata))
+        off += rdlength
+    return rcode, ips
+
+
+def doh_wire_query(name, doh_url, timeout):
+    """A record answers from an RFC 8484 DNS-over-HTTPS endpoint (?dns=<base64url>)."""
+    encoded = base64.urlsafe_b64encode(build_query(name)).rstrip(b"=").decode("ascii")
+    body = _doh_get(doh_url, "dns=" + encoded, "application/dns-message", timeout)
+    rcode, ips = parse_a_answers(body)
+    if rcode != 0:
+        raise RuntimeError("DNS rcode " + str(rcode))
+    return ips
+
+
+def doh_lookup(name, doh_url, timeout):
+    """Return (IPv4 answers, method). Tries the JSON API first, then the wire format."""
+    errors = []
+    try:
+        return doh_json_query(name, doh_url, timeout), "json"
+    except Exception as exc:
+        errors.append("json: " + str(exc))
+    try:
+        return doh_wire_query(name, doh_url, timeout), "wire"
+    except Exception as exc:
+        errors.append("wire: " + str(exc))
+    raise RuntimeError("; ".join(errors))
+
+
+def public_ipv4(ips):
+    """Split IPs into (public IPv4, dropped). Private, loopback and other special ranges are dropped."""
+    keep, dropped = [], []
+    for ip in ips:
+        try:
+            addr = ipaddress.ip_address(ip)
+            ok = addr.version == 4 and addr.is_global
+        except ValueError:
+            ok = False
+        (keep if ok else dropped).append(ip)
+    return keep, dropped
+
+
+def fmt_answers(keep, dropped, err):
+    parts = []
+    if keep:
+        parts.append(",".join(keep))
+    if dropped:
+        parts.append("(ignored non-public: " + ",".join(dropped) + ")")
+    if not keep and err:
+        parts.append("failed: " + err)
+    return " ".join(parts) if parts else "no answer"
 
 
 def system_dns(name):
@@ -192,13 +319,16 @@ def main():
     pairs = []
     for name in names:
         try:
-            doh_ips = doh_query(name, args.doh_url, args.timeout)
-            doh_line = ",".join(doh_ips) if doh_ips else "no answer"
+            doh_all, method = doh_lookup(name, args.doh_url, args.timeout)
+            doh_ips, doh_dropped = public_ipv4(doh_all)
+            doh_line = fmt_answers(doh_ips, doh_dropped, "")
+            doh_line += f" [via {method}]" if doh_all or doh_ips else ""
         except Exception as exc:
-            doh_ips = []
-            doh_line = "failed: " + str(exc)
-        sys_ips, sys_err = system_dns(name)
-        sys_line = ",".join(sys_ips) if sys_ips else ("failed: " + sys_err if sys_err else "no answer")
+            doh_ips, doh_dropped = [], []
+            doh_line = fmt_answers([], [], str(exc))
+        sys_all, sys_err = system_dns(name)
+        sys_ips, sys_dropped = public_ipv4(sys_all)
+        sys_line = fmt_answers(sys_ips, sys_dropped, sys_err)
         print(f"  {name}\n    DoH:    {doh_line}\n    system: {sys_line}")
         for ip in list(doh_ips) + list(sys_ips) + args.ip:
             pairs.append((ip, name))
