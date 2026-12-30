@@ -1,0 +1,366 @@
+From 75aca48ddee2def58b5a4caf4c99ac88ca0ce37c Mon Sep 17 00:00:00 2001
+From: Arena <agent@arena.ai>
+Date: Wed, 30 Dec 2026 22:10:23 +0000
+Subject: [PATCH 2/2] feat: optional proxy for app traffic
+
+Adds a 'Use proxy' switch in advanced settings with a proxy address
+(http://host:port or socks5://host:port). When on, OkHttp clients (API,
+downloader, Picasso) and the YouTube playback data source connect through
+the proxy. A 'Proxy only googlevideo.com' option limits it to googlevideo.com
+hosts; all other traffic keeps the default route. Off by default.
+---
+ .../debug/java/org/schabi/newpipe/DebugApp.kt |   3 +-
+ app/src/main/java/org/schabi/newpipe/App.java |   6 +-
+ .../schabi/newpipe/network/CustomProxy.java   | 169 ++++++++++++++++++
+ .../datasource/YoutubeHttpDataSource.java     |   5 +-
+ .../schabi/newpipe/util/PicassoHelper.java    |   4 +-
+ app/src/main/res/values/settings_keys.xml     |   3 +
+ app/src/main/res/values/strings.xml           |   6 +
+ app/src/main/res/xml/advanced_settings.xml    |  27 +++
+ 8 files changed, 218 insertions(+), 5 deletions(-)
+ create mode 100644 app/src/main/java/org/schabi/newpipe/network/CustomProxy.java
+
+diff --git a/app/src/debug/java/org/schabi/newpipe/DebugApp.kt b/app/src/debug/java/org/schabi/newpipe/DebugApp.kt
+index bee0223f6..b880933ff 100644
+--- a/app/src/debug/java/org/schabi/newpipe/DebugApp.kt
++++ b/app/src/debug/java/org/schabi/newpipe/DebugApp.kt
+@@ -8,6 +8,7 @@ import leakcanary.LeakCanary
+ import okhttp3.OkHttpClient
+ import org.acra.ACRA
+ import org.schabi.newpipe.extractor.downloader.Downloader
++import org.schabi.newpipe.network.CustomProxy
+ import org.schabi.newpipe.network.YoutubeDomainFronting
+ 
+ class DebugApp : App() {
+@@ -34,7 +35,7 @@ class DebugApp : App() {
+ 
+     override fun getDownloader(): Downloader {
+         val downloader = DownloaderImpl.init(
+-            YoutubeDomainFronting.configure(OkHttpClient.Builder())
++            CustomProxy.configure(YoutubeDomainFronting.configure(OkHttpClient.Builder()))
+                 .addNetworkInterceptor(StethoInterceptor())
+         )
+         setCookiesToDownloader(downloader)
+diff --git a/app/src/main/java/org/schabi/newpipe/App.java b/app/src/main/java/org/schabi/newpipe/App.java
+index 8c8196ed8..da36d23a4 100644
+--- a/app/src/main/java/org/schabi/newpipe/App.java
++++ b/app/src/main/java/org/schabi/newpipe/App.java
+@@ -24,6 +24,7 @@ import org.acra.config.CoreConfigurationBuilder;
+ import org.schabi.newpipe.error.ChallengeCookies;
+ import org.schabi.newpipe.extractor.NewPipe;
+ import org.schabi.newpipe.extractor.downloader.Downloader;
++import org.schabi.newpipe.network.CustomProxy;
+ import org.schabi.newpipe.network.YoutubeDomainFronting;
+ import org.schabi.newpipe.extractor.services.youtube.YoutubeApiDecoder;
+ import org.schabi.newpipe.ktx.ExceptionUtils;
+@@ -131,6 +132,7 @@ public class App extends MultiDexApplication {
+         DeviceUtils.updateAndroidAutoComponentState(this);
+ 
+         YoutubeDomainFronting.init(this);
++        CustomProxy.init(this);
+ 
+         NewPipe.init(getDownloader(),
+             Localization.getPreferredLocalization(this),
+@@ -264,8 +266,8 @@ public class App extends MultiDexApplication {
+ 
+ 
+     protected Downloader getDownloader() {
+-        final DownloaderImpl downloader = DownloaderImpl.init(
+-                YoutubeDomainFronting.configure(new okhttp3.OkHttpClient.Builder()));
++        final DownloaderImpl downloader = DownloaderImpl.init(CustomProxy.configure(
++                YoutubeDomainFronting.configure(new okhttp3.OkHttpClient.Builder())));
+         setCookiesToDownloader(downloader);
+         return downloader;
+     }
+diff --git a/app/src/main/java/org/schabi/newpipe/network/CustomProxy.java b/app/src/main/java/org/schabi/newpipe/network/CustomProxy.java
+new file mode 100644
+index 000000000..ceec87f1d
+--- /dev/null
++++ b/app/src/main/java/org/schabi/newpipe/network/CustomProxy.java
+@@ -0,0 +1,169 @@
++package org.schabi.newpipe.network;
++
++import android.content.Context;
++
++import androidx.annotation.Nullable;
++import androidx.preference.PreferenceManager;
++
++import org.schabi.newpipe.R;
++
++import java.io.IOException;
++import java.net.InetSocketAddress;
++import java.net.Proxy;
++import java.net.ProxySelector;
++import java.net.SocketAddress;
++import java.net.URI;
++import java.net.URISyntaxException;
++import java.util.Collections;
++import java.util.List;
++import java.util.Locale;
++
++import okhttp3.OkHttpClient;
++
++/**
++ * User-configured proxy for app traffic.
++ *
++ * <p>When the switch is on, connections go through the proxy set in the settings, as
++ * {@code http://host:port} (HTTP CONNECT) or {@code socks5://host:port} (SOCKS). With the
++ * "googlevideo.com only" option on, only googlevideo.com hosts (the video streams) use the
++ * proxy; everything else keeps the default route.</p>
++ *
++ * <p>The setting is read for each new connection, so changes apply without a restart.</p>
++ */
++public final class CustomProxy {
++
++    private static final String GOOGLEVIDEO_DOMAIN = "googlevideo.com";
++
++    @Nullable
++    private static volatile Context appContext;
++
++    private CustomProxy() {
++    }
++
++    /**
++     * Must be called once with any context before connections are made, so the settings can be
++     * read.
++     */
++    public static void init(final Context context) {
++        appContext = context.getApplicationContext();
++    }
++
++    /** @return whether the user enabled the proxy in the settings */
++    public static boolean isEnabled() {
++        final Context context = appContext;
++        return context != null && PreferenceManager.getDefaultSharedPreferences(context)
++                .getBoolean(context.getString(R.string.custom_proxy_key), false);
++    }
++
++    /** @return whether the proxy is only used for googlevideo.com hosts */
++    public static boolean isGooglevideoOnly() {
++        final Context context = appContext;
++        return context != null && PreferenceManager.getDefaultSharedPreferences(context)
++                .getBoolean(context.getString(R.string.custom_proxy_googlevideo_only_key), false);
++    }
++
++    @Nullable
++    private static String getProxyUrl() {
++        final Context context = appContext;
++        if (context == null) {
++            return null;
++        }
++        return PreferenceManager.getDefaultSharedPreferences(context)
++                .getString(context.getString(R.string.custom_proxy_url_key), "");
++    }
++
++    /**
++     * Parses a proxy address such as {@code http://127.0.0.1:8080} or
++     * {@code socks5://127.0.0.1:1080}.
++     *
++     * @return the proxy, or {@code null} if the address is empty or not valid
++     */
++    @Nullable
++    public static Proxy parseProxy(@Nullable final String value) {
++        if (value == null || value.trim().isEmpty()) {
++            return null;
++        }
++        try {
++            final URI uri = new URI(value.trim());
++            final String scheme = uri.getScheme() == null
++                    ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
++            final String host = uri.getHost() == null
++                    ? null : uri.getHost().replaceAll("^\\[|\\]$", "");
++            final int port = uri.getPort();
++            if (host == null || host.isEmpty() || port < 1 || port > 65535) {
++                return null;
++            }
++            final Proxy.Type type;
++            if (scheme.equals("http") || scheme.equals("https")) {
++                type = Proxy.Type.HTTP;
++            } else if (scheme.equals("socks") || scheme.equals("socks5")) {
++                type = Proxy.Type.SOCKS;
++            } else {
++                return null;
++            }
++            return new Proxy(type, InetSocketAddress.createUnresolved(host, port));
++        } catch (final URISyntaxException | IllegalArgumentException e) {
++            return null;
++        }
++    }
++
++    /** @return whether {@code host} is googlevideo.com or one of its subdomains */
++    public static boolean isGooglevideoHost(@Nullable final String host) {
++        if (host == null) {
++            return false;
++        }
++        final String lowerHost = host.toLowerCase(Locale.ROOT);
++        return lowerHost.equals(GOOGLEVIDEO_DOMAIN)
++                || lowerHost.endsWith("." + GOOGLEVIDEO_DOMAIN);
++    }
++
++    /**
++     * @return the proxy to connect to {@code host} through, or {@code null} to use the default
++     *         route (the proxy is off, the host is excluded, or the address is invalid)
++     */
++    @Nullable
++    public static Proxy getProxyFor(@Nullable final String host) {
++        if (!isEnabled()) {
++            return null;
++        }
++        if (isGooglevideoOnly() && !isGooglevideoHost(host)) {
++            return null;
++        }
++        return parseProxy(getProxyUrl());
++    }
++
++    /**
++     * Installs the proxy selector on an OkHttp client builder. The selector uses the default
++     * route whenever the proxy does not apply, so it is safe to install unconditionally.
++     *
++     * @param builder the builder to modify
++     * @return the same builder, for chaining
++     */
++    public static OkHttpClient.Builder configure(final OkHttpClient.Builder builder) {
++        return builder.proxySelector(SELECTOR);
++    }
++
++    private static final ProxySelector SELECTOR = new ProxySelector() {
++        @Override
++        public List<Proxy> select(@Nullable final URI uri) {
++            final Proxy proxy = getProxyFor(uri == null ? null : uri.getHost());
++            if (proxy != null) {
++                return Collections.singletonList(proxy);
++            }
++            final ProxySelector fallback = ProxySelector.getDefault();
++            if (fallback != null) {
++                return fallback.select(uri);
++            }
++            return Collections.singletonList(Proxy.NO_PROXY);
++        }
++
++        @Override
++        public void connectFailed(@Nullable final URI uri, @Nullable final SocketAddress sa,
++                                  @Nullable final IOException ioe) {
++            final ProxySelector fallback = ProxySelector.getDefault();
++            if (fallback != null) {
++                fallback.connectFailed(uri, sa, ioe);
++            }
++        }
++    };
++}
+diff --git a/app/src/main/java/org/schabi/newpipe/player/datasource/YoutubeHttpDataSource.java b/app/src/main/java/org/schabi/newpipe/player/datasource/YoutubeHttpDataSource.java
+index 34337b7b6..312f79dae 100644
+--- a/app/src/main/java/org/schabi/newpipe/player/datasource/YoutubeHttpDataSource.java
++++ b/app/src/main/java/org/schabi/newpipe/player/datasource/YoutubeHttpDataSource.java
+@@ -53,6 +53,7 @@ import org.schabi.newpipe.extractor.stream.AudioStream;
+ import org.schabi.newpipe.extractor.stream.StreamInfo;
+ import org.schabi.newpipe.extractor.stream.VideoStream;
+ import org.schabi.newpipe.extractor.utils.Utils;
++import org.schabi.newpipe.network.CustomProxy;
+ import org.schabi.newpipe.network.YoutubeDomainFronting;
+ import org.schabi.newpipe.util.SerializedCache;
+ 
+@@ -806,7 +807,9 @@ public final class YoutubeHttpDataSource extends BaseDataSource implements HttpD
+      * @return an {@link HttpURLConnection} created with the {@code url}
+      */
+     private HttpURLConnection openConnection(@NonNull final URL url) throws IOException {
+-        final HttpURLConnection connection = (HttpURLConnection) url.openConnection();
++        final Proxy proxy = CustomProxy.getProxyFor(url.getHost());
++        final HttpURLConnection connection = (HttpURLConnection) (proxy == null
++                ? url.openConnection() : url.openConnection(proxy));
+         if (connection instanceof HttpsURLConnection
+                 && YoutubeDomainFronting.isFrontedHost(url.getHost())
+                 && YoutubeDomainFronting.isEnabled()) {
+diff --git a/app/src/main/java/org/schabi/newpipe/util/PicassoHelper.java b/app/src/main/java/org/schabi/newpipe/util/PicassoHelper.java
+index 3ef54d805..3aa73972b 100644
+--- a/app/src/main/java/org/schabi/newpipe/util/PicassoHelper.java
++++ b/app/src/main/java/org/schabi/newpipe/util/PicassoHelper.java
+@@ -29,6 +29,7 @@ import java.util.function.Consumer;
+ 
+ import okhttp3.Interceptor;
+ import okhttp3.OkHttpClient;
++import org.schabi.newpipe.network.CustomProxy;
+ import org.schabi.newpipe.network.YoutubeDomainFronting;
+ import okhttp3.Request;
+ import okhttp3.Response;
+@@ -96,7 +97,8 @@ public final class PicassoHelper {
+ 
+     public static void init(final Context context) {
+         picassoCache = new LruCache(512 * 1024 * 1024);
+-        picassoDownloaderClient = YoutubeDomainFronting.configure(new OkHttpClient.Builder())
++        picassoDownloaderClient = CustomProxy.configure(
++                YoutubeDomainFronting.configure(new OkHttpClient.Builder()))
+                 .cache(new okhttp3.Cache(new File(context.getExternalCacheDir(), "picasso"),
+                         512 * 1024 * 1024))
+                 // this should already be the default timeout in OkHttp3, but just to be sure...
+diff --git a/app/src/main/res/values/settings_keys.xml b/app/src/main/res/values/settings_keys.xml
+index af51be1d3..8e24f54d3 100644
+--- a/app/src/main/res/values/settings_keys.xml
++++ b/app/src/main/res/values/settings_keys.xml
+@@ -1912,6 +1912,9 @@
+     <string name="youtube_drc_key" translatable="false">youtube_drc</string>
+     <string name="youtube_domain_fronting_key" translatable="false">youtube_domain_fronting</string>
+     <string name="youtube_domain_fronting_ip_key" translatable="false">youtube_domain_fronting_ip</string>
++    <string name="custom_proxy_key" translatable="false">custom_proxy</string>
++    <string name="custom_proxy_url_key" translatable="false">custom_proxy_url</string>
++    <string name="custom_proxy_googlevideo_only_key" translatable="false">custom_proxy_googlevideo_only</string>
+     <string name="plugin_override_cookies_key" translatable="false">pipepipe_override_cookies</string>
+     <string name="plugin_override_cookies_value_key" translatable="false">pipepipe_override_cookies_value</string>
+     <string name="feed_check_livestreams_key" translatable="false">feed_check_livestreams</string>
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index 23c4fd7ff..cd1396f5e 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -1312,6 +1312,12 @@ Only add repositories you trust.</string>
+ <string name="youtube_domain_fronting_title">YouTube domain fronting</string>
+ <string name="youtube_domain_fronting_ip_title">Front IP address</string>
+ <string name="youtube_domain_fronting_ip_summary">Google IP that YouTube connects to when fronting is on. Empty means the IP that www.google.com resolves to. Enter an IP to override it.</string>
++<string name="custom_proxy_title">Use proxy</string>
++<string name="custom_proxy_summary">Send app connections through a proxy. Applies to new connections.</string>
++<string name="custom_proxy_url_title">Proxy address</string>
++<string name="custom_proxy_url_summary">Format: http://host:port or socks5://host:port (for example socks5://127.0.0.1:1080).</string>
++<string name="custom_proxy_googlevideo_only_title">Proxy only googlevideo.com</string>
++<string name="custom_proxy_googlevideo_only_summary">Send only video stream connections through the proxy. Other traffic connects directly.</string>
+ <string name="youtube_domain_fronting_summary">Connect to YouTube through a Google front domain (SNI www.google.com) to get past SNI-based blocking. Applies to new connections; restart the app to apply to all. Needs a Google-reachable network.</string>
+ <string name="plugin_token_title">Access token</string>
+ <string name="plugin_token_summary">Enter the access token provided by the service.</string>
+diff --git a/app/src/main/res/xml/advanced_settings.xml b/app/src/main/res/xml/advanced_settings.xml
+index 8da43107b..d964abf07 100644
+--- a/app/src/main/res/xml/advanced_settings.xml
++++ b/app/src/main/res/xml/advanced_settings.xml
+@@ -50,6 +50,33 @@
+                 app:singleLineTitle="false"
+                 app:iconSpaceReserved="false" />
+ 
++        <SwitchPreferenceCompat
++                android:defaultValue="false"
++                android:key="@string/custom_proxy_key"
++                android:summary="@string/custom_proxy_summary"
++                android:title="@string/custom_proxy_title"
++                app:singleLineTitle="false"
++                app:iconSpaceReserved="false" />
++
++        <EditTextPreference
++                android:defaultValue=""
++                android:dependency="@string/custom_proxy_key"
++                android:inputType="text"
++                android:key="@string/custom_proxy_url_key"
++                android:summary="@string/custom_proxy_url_summary"
++                android:title="@string/custom_proxy_url_title"
++                app:singleLineTitle="false"
++                app:iconSpaceReserved="false" />
++
++        <SwitchPreferenceCompat
++                android:defaultValue="false"
++                android:dependency="@string/custom_proxy_key"
++                android:key="@string/custom_proxy_googlevideo_only_key"
++                android:summary="@string/custom_proxy_googlevideo_only_summary"
++                android:title="@string/custom_proxy_googlevideo_only_title"
++                app:singleLineTitle="false"
++                app:iconSpaceReserved="false" />
++
+         <SwitchPreferenceCompat
+                 android:defaultValue="false"
+                 android:key="@string/youtube_drc_key"
+-- 
+2.39.5
+

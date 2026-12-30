@@ -3,9 +3,13 @@
 The application code lives in the `PipePipeClient` and `PipePipeExtractor` submodules. This
 directory holds patches for changes that have not been merged upstream yet.
 
-## YouTube domain fronting (`PipePipeClient/`)
+## YouTube domain fronting and proxy (`PipePipeClient/`)
 
-Patch: `PipePipeClient/0001-feat-built-in-YouTube-domain-fronting-opt-in.patch`
+Patches (apply in order):
+
+* `PipePipeClient/0001-feat-built-in-YouTube-domain-fronting-opt-in.patch`: domain fronting.
+* `PipePipeClient/0002-feat-optional-proxy-for-app-traffic.patch`: optional proxy.
+
 Base: `PipePipeClient` at `994c63d` (v5.7.1), the commit pinned by this repository.
 
 ### Apply
@@ -13,7 +17,7 @@ Base: `PipePipeClient` at `994c63d` (v5.7.1), the commit pinned by this reposito
 ```sh
 cd PipePipeClient
 git checkout -b youtube-domain-fronting 994c63d
-git am ../patches/PipePipeClient/0001-feat-built-in-YouTube-domain-fronting-opt-in.patch
+git am ../patches/PipePipeClient/*.patch
 ```
 
 ### What it does
@@ -23,6 +27,17 @@ git am ../patches/PipePipeClient/0001-feat-built-in-YouTube-domain-fronting-opt-
 * Covers the extractor/API OkHttp client (`App.getDownloader`, and the debug build's client),
   Picasso thumbnails (`PicassoHelper`) and the HttpsURLConnection-based playback source
   (`YoutubeHttpDataSource`).
+
+### Optional proxy (`0002`)
+
+* Adds **Settings → Advanced → Use proxy** (off by default), with an address field:
+  `http://host:port` (HTTP CONNECT) or `socks5://host:port`.
+* **Proxy only googlevideo.com** (off by default): when on, only `googlevideo.com` and its
+  subdomains (the video streams) use the proxy, and everything else keeps the default route. When
+  off, all app traffic goes through the proxy.
+* Covers the OkHttp clients (`ProxySelector` in `CustomProxy.configure`, used by the downloader,
+  the debug build and Picasso) and the playback source (`YoutubeHttpDataSource.openConnection`).
+* An empty or invalid address means the default route is used.
 
 ### Status: not compiled, not tested against Google
 
@@ -38,8 +53,12 @@ edge. Only the Java syntax (via a Python parser) and the XML were checked. Befor
 
 * **Android 6.0 and older (API ≤ 23):** OkHttp calls `setHostname(realHost)` on the socket, which
   overrides the front SNI. Fronting has no effect on these versions.
-* **DNS is not overridden.** The real hostnames are still resolved by the system resolver. If DNS
-  is poisoned, the connection goes to the wrong IP.
+* **DNS for the playback source is not overridden.** `YoutubeHttpDataSource` still resolves the real
+  hostname with the system resolver, so poisoned DNS sends it to the wrong IP. OkHttp clients use
+  the front IP for fronted hosts (no lookup of the real host).
+* **SOCKS proxies and DNS.** With a SOCKS proxy, OkHttp resolves the target hostname locally
+  (through the same resolver) before handing it to the proxy. With poisoned DNS, a SOCKS route can
+  go to the wrong IP. HTTP proxies receive the hostname and resolve it themselves.
 * **Front domain is fixed** at `www.google.com`. Google can block a single front, and there is no
   fallback list.
 * Toggling the switch affects new connections. Pooled connections keep the old SNI until closed.

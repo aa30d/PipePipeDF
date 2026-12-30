@@ -1,14 +1,22 @@
-From d90fd7bbd41e9c6dc7cfcbb235cef45836e75988 Mon Sep 17 00:00:00 2001
+From 59274fa43c3ee8492725831d6370326793c36256 Mon Sep 17 00:00:00 2001
 From: Arena Agent <agent@arena.ai>
 Date: Sat, 26 Dec 2026 18:43:06 +0000
-Subject: [PATCH] feat: built-in YouTube domain fronting (opt-in)
+Subject: [PATCH 1/2] feat: built-in YouTube domain fronting (opt-in)
 
 Adds an opt-in 'YouTube domain fronting' switch in advanced settings. When
-enabled, TLS connections to YouTube-owned hosts (youtube.com, youtu.be,
-youtube-nocookie.com, ytimg.com, ggpht.com, googlevideo.com) are opened with
-SNI www.google.com while the Host header and certificate checks still use the
-real host. Applied to the extractor/API OkHttp client, Picasso image loading
-and the HttpsURLConnection-based YouTube playback data source.
+enabled, TLS connections to YouTube-owned and Google hosts (the
+SNI_REWRITE_SUFFIXES list from MasterHttpRelayVPN-RUST, plus
+youtubei.googleapis.com) are opened with SNI www.google.com, while the Host
+header and certificate checks still use the real host.
+
+googlevideo.com is not fronted: the front answers 421 Misdirected Request for
+its video nodes, which broke SABR playback.
+
+The front IP is the first public IPv4 that www.google.com resolves to, unless
+one is entered in the settings. Falls back to 216.239.38.120.
+
+Applied to the extractor/API OkHttp client, Picasso image loading and the
+HttpsURLConnection-based YouTube playback data source.
 ---
  .../debug/java/org/schabi/newpipe/DebugApp.kt |   3 +-
  app/src/main/java/org/schabi/newpipe/App.java |   6 +-
@@ -22,7 +30,7 @@ and the HttpsURLConnection-based YouTube playback data source.
  create mode 100644 app/src/main/java/org/schabi/newpipe/network/YoutubeDomainFronting.java
 
 diff --git a/app/src/debug/java/org/schabi/newpipe/DebugApp.kt b/app/src/debug/java/org/schabi/newpipe/DebugApp.kt
-index cc880c9..bee0223 100644
+index cc880c9ac..bee0223f6 100644
 --- a/app/src/debug/java/org/schabi/newpipe/DebugApp.kt
 +++ b/app/src/debug/java/org/schabi/newpipe/DebugApp.kt
 @@ -8,6 +8,7 @@ import leakcanary.LeakCanary
@@ -43,7 +51,7 @@ index cc880c9..bee0223 100644
          )
          setCookiesToDownloader(downloader)
 diff --git a/app/src/main/java/org/schabi/newpipe/App.java b/app/src/main/java/org/schabi/newpipe/App.java
-index 98be76a..8c8196e 100644
+index 98be76a5b..8c8196ed8 100644
 --- a/app/src/main/java/org/schabi/newpipe/App.java
 +++ b/app/src/main/java/org/schabi/newpipe/App.java
 @@ -24,6 +24,7 @@ import org.acra.config.CoreConfigurationBuilder;
@@ -75,7 +83,7 @@ index 98be76a..8c8196e 100644
      }
 diff --git a/app/src/main/java/org/schabi/newpipe/network/YoutubeDomainFronting.java b/app/src/main/java/org/schabi/newpipe/network/YoutubeDomainFronting.java
 new file mode 100644
-index 0000000..a5ed695
+index 000000000..a5ed695db
 --- /dev/null
 +++ b/app/src/main/java/org/schabi/newpipe/network/YoutubeDomainFronting.java
 @@ -0,0 +1,312 @@
@@ -392,7 +400,7 @@ index 0000000..a5ed695
 +    }
 +}
 diff --git a/app/src/main/java/org/schabi/newpipe/player/datasource/YoutubeHttpDataSource.java b/app/src/main/java/org/schabi/newpipe/player/datasource/YoutubeHttpDataSource.java
-index b98f3f3..34337b7 100644
+index b98f3f3fd..34337b7b6 100644
 --- a/app/src/main/java/org/schabi/newpipe/player/datasource/YoutubeHttpDataSource.java
 +++ b/app/src/main/java/org/schabi/newpipe/player/datasource/YoutubeHttpDataSource.java
 @@ -53,6 +53,7 @@ import org.schabi.newpipe.extractor.stream.AudioStream;
@@ -431,7 +439,7 @@ index b98f3f3..34337b7 100644
  
      /**
 diff --git a/app/src/main/java/org/schabi/newpipe/util/PicassoHelper.java b/app/src/main/java/org/schabi/newpipe/util/PicassoHelper.java
-index 048f0a7..3ef54d8 100644
+index 048f0a749..3ef54d805 100644
 --- a/app/src/main/java/org/schabi/newpipe/util/PicassoHelper.java
 +++ b/app/src/main/java/org/schabi/newpipe/util/PicassoHelper.java
 @@ -29,6 +29,7 @@ import java.util.function.Consumer;
@@ -452,7 +460,7 @@ index 048f0a7..3ef54d8 100644
                          512 * 1024 * 1024))
                  // this should already be the default timeout in OkHttp3, but just to be sure...
 diff --git a/app/src/main/res/values/settings_keys.xml b/app/src/main/res/values/settings_keys.xml
-index d8efb39..af51be1 100644
+index d8efb390b..af51be1d3 100644
 --- a/app/src/main/res/values/settings_keys.xml
 +++ b/app/src/main/res/values/settings_keys.xml
 @@ -1910,6 +1910,8 @@
@@ -465,7 +473,7 @@ index d8efb39..af51be1 100644
      <string name="plugin_override_cookies_value_key" translatable="false">pipepipe_override_cookies_value</string>
      <string name="feed_check_livestreams_key" translatable="false">feed_check_livestreams</string>
 diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
-index 40dfe70..23c4fd7 100644
+index 40dfe7097..23c4fd7ff 100644
 --- a/app/src/main/res/values/strings.xml
 +++ b/app/src/main/res/values/strings.xml
 @@ -1309,6 +1309,10 @@ Only add repositories you trust.</string>
@@ -480,7 +488,7 @@ index 40dfe70..23c4fd7 100644
  <string name="plugin_token_summary">Enter the access token provided by the service.</string>
  <string name="feed_check_livestreams_title">Check for livestreams when updating the feed</string>
 diff --git a/app/src/main/res/xml/advanced_settings.xml b/app/src/main/res/xml/advanced_settings.xml
-index 67bd9bf..8da4310 100644
+index 67bd9bf69..8da43107b 100644
 --- a/app/src/main/res/xml/advanced_settings.xml
 +++ b/app/src/main/res/xml/advanced_settings.xml
 @@ -32,6 +32,24 @@
